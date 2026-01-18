@@ -11,15 +11,17 @@ static sigjmp_buf g_jmp;
 // Signal handler - jump back to test loop on crash
 static void on_crash(int sig) { siglongjmp(g_jmp, sig); }
 
-// Fake allocators - return NULL at g_fail_at'th call
-static void* fake_malloc(size_t sz) { return (++g_count == g_fail_at) ? NULL : malloc(sz); }
-static void* fake_realloc(void* p, size_t sz) { return (++g_count == g_fail_at) ? NULL : realloc(p, sz); }
-static void* fake_calloc(size_t n, size_t sz) { return (++g_count == g_fail_at) ? NULL : calloc(n, sz); }
+// Custom allocators - return NULL at g_fail_at'th call
+static void* test_malloc(size_t sz) { return (++g_count == g_fail_at) ? NULL : malloc(sz); }
+static void* test_realloc(void* p, size_t sz) { return (++g_count == g_fail_at) ? NULL : realloc(p, sz); }
+static void* test_calloc(size_t n, size_t sz) { return (++g_count == g_fail_at) ? NULL : calloc(n, sz); }
+static void  test_free(void* p) { free(p); }
 
-// Intercept allocators before including tinyexr
-#define malloc fake_malloc
-#define realloc fake_realloc
-#define calloc fake_calloc
+// Use official TINYEXR custom allocator macros
+#define TINYEXR_MALLOC(sz)       test_malloc(sz)
+#define TINYEXR_REALLOC(p, sz)   test_realloc(p, sz)
+#define TINYEXR_CALLOC(n, sz)    test_calloc(n, sz)
+#define TINYEXR_FREE(p)          test_free(p)
 
 #define TINYEXR_IMPLEMENTATION
 #define TINYEXR_USE_MINIZ 0
@@ -36,7 +38,7 @@ int main() {
     unsigned char* out = NULL;
     const char* err = NULL;
     SaveEXRToMemory(pixels, 4, 4, 4, 0, &out, &err);
-    if (out) free(out);
+    if (out) TINYEXR_FREE(out);
     if (err) FreeEXRErrorMessage(err);
     int num_mallocs = g_count;
 
@@ -53,7 +55,7 @@ int main() {
         if (sigsetjmp(g_jmp, 1) == 0) {      // Returns 0 on first call
             int ret = SaveEXRToMemory(pixels, 4, 4, 4, 0, &out, &err);
             printf("  #%d: ret=%d %s\n", i, ret, err ? err : "");
-            if (out) free(out);
+            if (out) TINYEXR_FREE(out);
             if (err) FreeEXRErrorMessage(err);
         } else {                             // Returns sig after siglongjmp from crash
             printf("  #%d: CRASH\n", i);
