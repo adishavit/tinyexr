@@ -196,6 +196,22 @@ extern "C" {
 #define TINYEXR_ERROR_SERIALIZATION_FAILED (-12)
 #define TINYEXR_ERROR_LAYER_NOT_FOUND (-13)
 #define TINYEXR_ERROR_DATA_TOO_LARGE (-14)
+#define TINYEXR_ERROR_OUT_OF_MEMORY (-15)
+
+// Custom memory allocation macros. Override these before including tinyexr.h
+// to use your own allocator.
+#ifndef TINYEXR_MALLOC
+#define TINYEXR_MALLOC(sz) malloc(sz)
+#endif
+#ifndef TINYEXR_REALLOC
+#define TINYEXR_REALLOC(p, sz) realloc(p, sz)
+#endif
+#ifndef TINYEXR_FREE
+#define TINYEXR_FREE(p) free(p)
+#endif
+#ifndef TINYEXR_CALLOC
+#define TINYEXR_CALLOC(nmemb, sz) calloc(nmemb, sz)
+#endif
 
 // @note { OpenEXR file format: http://www.openexr.com/openexrfilelayout.pdf }
 
@@ -856,24 +872,26 @@ typedef long long tinyexr_int64;
 //  return bint.c[0] == 1;
 //}
 
+// strdup replacement that routes through TINYEXR_MALLOC so all allocations
+// go through the custom allocator.
+static char *tinyexr_strdup(const char *s) {
+  if (!s) return NULL;
+  size_t len = strlen(s) + 1;
+  char *d = static_cast<char *>(TINYEXR_MALLOC(len));
+  if (d) memcpy(d, s, len);
+  return d;
+}
+
 static void SetErrorMessage(const std::string &msg, const char **err) {
   if (err) {
-#ifdef _WIN32
-    (*err) = _strdup(msg.c_str());
-#else
-    (*err) = strdup(msg.c_str());
-#endif
+    (*err) = tinyexr_strdup(msg.c_str());
   }
 }
 
 #if 0
 static void SetWarningMessage(const std::string &msg, const char **warn) {
   if (warn) {
-#ifdef _WIN32
-    (*warn) = _strdup(msg.c_str());
-#else
-    (*warn) = strdup(msg.c_str());
-#endif
+    (*warn) = tinyexr_strdup(msg.c_str());
   }
 }
 #endif
@@ -5723,7 +5741,14 @@ static unsigned char **AllocateImage(int num_channels,
                                      int data_width, int data_height, bool *success) {
   unsigned char **images =
       reinterpret_cast<unsigned char **>(static_cast<float **>(
-          malloc(sizeof(float *) * static_cast<size_t>(num_channels))));
+          TINYEXR_MALLOC(sizeof(float *) * static_cast<size_t>(num_channels))));
+
+  if (!images) {
+    if (success) {
+      (*success) = false;
+    }
+    return NULL;
+  }
 
   for (size_t c = 0; c < static_cast<size_t>(num_channels); c++) {
     images[c] = NULL;
@@ -5741,10 +5766,10 @@ static unsigned char **AllocateImage(int num_channels,
       if (requested_pixel_types[c] == TINYEXR_PIXELTYPE_HALF) {
         images[c] =
             reinterpret_cast<unsigned char *>(static_cast<unsigned short *>(
-                malloc(sizeof(unsigned short) * data_len)));
+                TINYEXR_MALLOC(sizeof(unsigned short) * data_len)));
       } else if (requested_pixel_types[c] == TINYEXR_PIXELTYPE_FLOAT) {
         images[c] = reinterpret_cast<unsigned char *>(
-            static_cast<float *>(malloc(sizeof(float) * data_len)));
+            static_cast<float *>(TINYEXR_MALLOC(sizeof(float) * data_len)));
       } else {
         images[c] = NULL; // just in case.
         valid = false;
@@ -5754,14 +5779,19 @@ static unsigned char **AllocateImage(int num_channels,
       // pixel_data_size += sizeof(float);
       // channel_offset += sizeof(float);
       images[c] = reinterpret_cast<unsigned char *>(
-          static_cast<float *>(malloc(sizeof(float) * data_len)));
+          static_cast<float *>(TINYEXR_MALLOC(sizeof(float) * data_len)));
     } else if (channels[c].pixel_type == TINYEXR_PIXELTYPE_UINT) {
       // pixel_data_size += sizeof(unsigned int);
       // channel_offset += sizeof(unsigned int);
       images[c] = reinterpret_cast<unsigned char *>(
-          static_cast<unsigned int *>(malloc(sizeof(unsigned int) * data_len)));
+          static_cast<unsigned int *>(TINYEXR_MALLOC(sizeof(unsigned int) * data_len)));
     } else {
       images[c] = NULL; // just in case.
+      valid = false;
+      break;
+    }
+
+    if (!images[c]) {
       valid = false;
       break;
     }
@@ -5770,7 +5800,7 @@ static unsigned char **AllocateImage(int num_channels,
   if (!valid) {
     for (size_t c = 0; c < static_cast<size_t>(num_channels); c++) {
       if (images[c]) {
-        free(images[c]);
+        TINYEXR_FREE(images[c]);
         images[c] = NULL;
       }
     }
@@ -6080,7 +6110,10 @@ static int ParseEXRHeader(HeaderInfo *info, bool *empty_header,
         attrib.type[255] = '\0';
         //std::cout << "i = " << info->attributes.size() << ", dsize = " << data.size() << "\n";
         attrib.size = static_cast<int>(data.size());
-        attrib.value = static_cast<unsigned char *>(malloc(data.size()));
+        attrib.value = static_cast<unsigned char *>(TINYEXR_MALLOC(data.size()));
+        if (!attrib.value) {
+          return TINYEXR_ERROR_OUT_OF_MEMORY;
+        }
         memcpy(reinterpret_cast<char *>(attrib.value), &data.at(0),
                data.size());
         info->attributes.push_back(attrib);
@@ -6228,8 +6261,12 @@ static bool ConvertHeader(EXRHeader *exr_header, const HeaderInfo &info, std::st
 
   exr_header->num_channels = static_cast<int>(info.channels.size());
 
-  exr_header->channels = static_cast<EXRChannelInfo *>(malloc(
+  exr_header->channels = static_cast<EXRChannelInfo *>(TINYEXR_MALLOC(
       sizeof(EXRChannelInfo) * static_cast<size_t>(exr_header->num_channels)));
+  if (!exr_header->channels) {
+    if (err) { (*err) += "Out of memory.\n"; }
+    return false;
+  }
   for (size_t c = 0; c < static_cast<size_t>(exr_header->num_channels); c++) {
 #ifdef _MSC_VER
     strncpy_s(exr_header->channels[c].name, info.channels[c].name.c_str(), 255);
@@ -6246,14 +6283,22 @@ static bool ConvertHeader(EXRHeader *exr_header, const HeaderInfo &info, std::st
   }
 
   exr_header->pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(exr_header->num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(exr_header->num_channels)));
+  if (!exr_header->pixel_types) {
+    if (err) { (*err) += "Out of memory.\n"; }
+    return false;
+  }
   for (size_t c = 0; c < static_cast<size_t>(exr_header->num_channels); c++) {
     exr_header->pixel_types[c] = info.channels[c].pixel_type;
   }
 
   // Initially fill with values of `pixel_types`
   exr_header->requested_pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(exr_header->num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(exr_header->num_channels)));
+  if (!exr_header->requested_pixel_types) {
+    if (err) { (*err) += "Out of memory.\n"; }
+    return false;
+  }
   for (size_t c = 0; c < static_cast<size_t>(exr_header->num_channels); c++) {
     exr_header->requested_pixel_types[c] = info.channels[c].pixel_type;
   }
@@ -6267,8 +6312,13 @@ static bool ConvertHeader(EXRHeader *exr_header, const HeaderInfo &info, std::st
       exr_header->num_custom_attributes = TINYEXR_MAX_CUSTOM_ATTRIBUTES;
     }
 
-    exr_header->custom_attributes = static_cast<EXRAttribute *>(malloc(
+    exr_header->custom_attributes = static_cast<EXRAttribute *>(TINYEXR_MALLOC(
         sizeof(EXRAttribute) * size_t(exr_header->num_custom_attributes)));
+    if (!exr_header->custom_attributes) {
+      if (err) { (*err) += "Out of memory.\n"; }
+      exr_header->num_custom_attributes = 0;
+      return false;
+    }
 
     for (size_t i = 0; i < size_t(exr_header->num_custom_attributes); i++) {
       memcpy(exr_header->custom_attributes[i].name, info.attributes[i].name,
@@ -6373,7 +6423,10 @@ static int DecodeTiledLevel(EXRImage* exr_image, const EXRHeader* exr_header,
   }
 #endif
   exr_image->tiles = static_cast<EXRTile*>(
-    calloc(static_cast<size_t>(num_tiles), sizeof(EXRTile)));
+    TINYEXR_CALLOC(static_cast<size_t>(num_tiles), sizeof(EXRTile)));
+  if (!exr_image->tiles) {
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
 
 #if TINYEXR_HAS_CXX11 && (TINYEXR_USE_THREAD > 0)
   std::vector<std::thread> workers;
@@ -6864,7 +6917,7 @@ static int DecodeChunk(EXRImage *exr_image, const EXRHeader *exr_header,
     // free alloced image.
     for (size_t c = 0; c < static_cast<size_t>(num_channels); c++) {
       if (exr_image->images[c]) {
-        free(exr_image->images[c]);
+        TINYEXR_FREE(exr_image->images[c]);
         exr_image->images[c] = NULL;
       }
     }
@@ -7535,11 +7588,11 @@ static int DecodeEXRImage(EXRImage *exr_image, const EXRHeader *exr_header,
       if ((exr_header->num_channels > 0) && exr_image && exr_image->images) {
         for (size_t c = 0; c < size_t(exr_header->num_channels); c++) {
           if (exr_image->images[c]) {
-            free(exr_image->images[c]);
+            TINYEXR_FREE(exr_image->images[c]);
             exr_image->images[c] = NULL;
           }
         }
-        free(exr_image->images);
+        TINYEXR_FREE(exr_image->images);
         exr_image->images = NULL;
       }
 #endif
@@ -7634,13 +7687,14 @@ int EXRLayers(const char *filename, const char **layer_names[], int *num_layers,
 
   (*num_layers) = int(layer_vec.size());
   (*layer_names) = static_cast<const char **>(
-      malloc(sizeof(const char *) * static_cast<size_t>(layer_vec.size())));
+      TINYEXR_MALLOC(sizeof(const char *) * static_cast<size_t>(layer_vec.size())));
+  if (!(*layer_names)) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    FreeEXRHeader(&exr_header);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (size_t c = 0; c < static_cast<size_t>(layer_vec.size()); c++) {
-#ifdef _MSC_VER
-    (*layer_names)[c] = _strdup(layer_vec[c].c_str());
-#else
-    (*layer_names)[c] = strdup(layer_vec[c].c_str());
-#endif
+    (*layer_names)[c] = tinyexr::tinyexr_strdup(layer_vec[c].c_str());
   }
 
   FreeEXRHeader(&exr_header);
@@ -7755,8 +7809,14 @@ int LoadEXRWithLayer(float **out_rgba, int *width, int *height,
     // Grayscale channel only.
 
     (*out_rgba) = reinterpret_cast<float *>(
-        malloc(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
+        TINYEXR_MALLOC(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
                static_cast<size_t>(exr_image.height)));
+    if (!(*out_rgba)) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      FreeEXRHeader(&exr_header);
+      FreeEXRImage(&exr_image);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
 
     if (exr_header.tiled) {
       const size_t tile_size_x = static_cast<size_t>(exr_header.tile_size_x);
@@ -7830,8 +7890,14 @@ int LoadEXRWithLayer(float **out_rgba, int *width, int *height,
     }
 
     (*out_rgba) = reinterpret_cast<float *>(
-        malloc(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
+        TINYEXR_MALLOC(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
                static_cast<size_t>(exr_image.height)));
+    if (!(*out_rgba)) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      FreeEXRHeader(&exr_header);
+      FreeEXRImage(&exr_image);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
     if (exr_header.tiled) {
       const size_t tile_size_x = static_cast<size_t>(exr_header.tile_size_x);
       const size_t tile_size_y = static_cast<size_t>(exr_header.tile_size_y);
@@ -7967,9 +8033,12 @@ int ParseEXRHeaderFromMemory(EXRHeader *exr_header, const EXRVersion *version,
       // release mem
       for (size_t i = 0; i < info.attributes.size(); i++) {
         if (info.attributes[i].value) {
-          free(info.attributes[i].value);
+          TINYEXR_FREE(info.attributes[i].value);
         }
       }
+      // Free partially allocated header fields.
+      FreeEXRHeader(exr_header);
+      InitEXRHeader(exr_header);
       if (err && !err_str.empty()) {
         tinyexr::SetErrorMessage(err_str, err);
       }
@@ -8048,8 +8117,14 @@ int LoadEXRFromMemory(float **out_rgba, int *width, int *height,
     // Grayscale channel only.
 
     (*out_rgba) = reinterpret_cast<float *>(
-        malloc(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
+        TINYEXR_MALLOC(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
                static_cast<size_t>(exr_image.height)));
+    if (!(*out_rgba)) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      FreeEXRHeader(&exr_header);
+      FreeEXRImage(&exr_image);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
 
     if (exr_header.tiled) {
       const size_t tile_size_x = static_cast<size_t>(exr_header.tile_size_x);
@@ -8122,8 +8197,14 @@ int LoadEXRFromMemory(float **out_rgba, int *width, int *height,
     }
 
     (*out_rgba) = reinterpret_cast<float *>(
-        malloc(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
+        TINYEXR_MALLOC(4 * sizeof(float) * static_cast<size_t>(exr_image.width) *
                static_cast<size_t>(exr_image.height)));
+    if (!(*out_rgba)) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      FreeEXRHeader(&exr_header);
+      FreeEXRImage(&exr_image);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
 
     if (exr_header.tiled) {
       const size_t tile_size_x = static_cast<size_t>(exr_header.tile_size_x);
@@ -8316,7 +8397,7 @@ struct MemoryMappedFile {
       return;
     }
 
-    data = reinterpret_cast<unsigned char *>(malloc(size));
+    data = reinterpret_cast<unsigned char *>(TINYEXR_MALLOC(size));
     if (!data) {
       size = 0;
       fclose(fp);
@@ -8360,7 +8441,7 @@ struct MemoryMappedFile {
     }
 #else
     if (data) {
-      (void)free(data);
+      (void)TINYEXR_FREE(data);
     }
     data = NULL;
 #endif
@@ -9419,7 +9500,11 @@ static size_t SaveEXRNPartImageToMemory(const EXRImage* exr_images,
     tinyexr::SetErrorMessage("Output memory size is zero", err);
     return TINYEXR_ERROR_INVALID_DATA;
   }
-  (*memory_out) = static_cast<unsigned char*>(malloc(size_t(total_size)));
+  (*memory_out) = static_cast<unsigned char*>(TINYEXR_MALLOC(size_t(total_size)));
+  if (!(*memory_out)) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return 0;
+  }
 
   // Writing header
   memcpy((*memory_out), &memory[0], memory.size());
@@ -9563,7 +9648,7 @@ int SaveEXRImageToFile(const EXRImage *exr_image, const EXRHeader *exr_header,
   if ((mem_size > 0) && mem) {
     written_size = fwrite(mem, 1, mem_size, fp);
   }
-  free(mem);
+  TINYEXR_FREE(mem);
 
   fclose(fp);
 
@@ -9633,7 +9718,7 @@ int SaveEXRMultipartImageToFile(const EXRImage* exr_images,
   if ((mem_size > 0) && mem) {
     written_size = fwrite(mem, 1, mem_size, fp);
   }
-  free(mem);
+  TINYEXR_FREE(mem);
 
   fclose(fp);
 
@@ -9829,19 +9914,35 @@ int LoadDeepEXR(DeepImage *deep_image, const char *filename, const char **err) {
   }
 
   deep_image->image = static_cast<float ***>(
-      malloc(sizeof(float **) * static_cast<size_t>(num_channels)));
+      TINYEXR_MALLOC(sizeof(float **) * static_cast<size_t>(num_channels)));
+  if (!deep_image->image) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (int c = 0; c < num_channels; c++) {
     deep_image->image[c] = static_cast<float **>(
-        malloc(sizeof(float *) * static_cast<size_t>(data_height)));
+        TINYEXR_MALLOC(sizeof(float *) * static_cast<size_t>(data_height)));
+    if (!deep_image->image[c]) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
     for (int y = 0; y < data_height; y++) {
     }
   }
 
   deep_image->offset_table = static_cast<int **>(
-      malloc(sizeof(int *) * static_cast<size_t>(data_height)));
+      TINYEXR_MALLOC(sizeof(int *) * static_cast<size_t>(data_height)));
+  if (!deep_image->offset_table) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (int y = 0; y < data_height; y++) {
     deep_image->offset_table[y] = static_cast<int *>(
-        malloc(sizeof(int) * static_cast<size_t>(data_width)));
+        TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(data_width)));
+    if (!deep_image->offset_table[y]) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
   }
 
   for (size_t y = 0; y < static_cast<size_t>(num_blocks); y++) {
@@ -9949,7 +10050,11 @@ int LoadDeepEXR(DeepImage *deep_image, const char *filename, const char **err) {
       tinyexr::tinyexr_uint64 data_offset = 0;
       for (size_t c = 0; c < static_cast<size_t>(num_channels); c++) {
         deep_image->image[c][y] = static_cast<float *>(
-            malloc(sizeof(float) * static_cast<size_t>(samples_per_line)));
+            TINYEXR_MALLOC(sizeof(float) * static_cast<size_t>(samples_per_line)));
+        if (!deep_image->image[c][y]) {
+          tinyexr::SetErrorMessage("Out of memory.", err);
+          return TINYEXR_ERROR_OUT_OF_MEMORY;
+        }
 
         if (channels[c].pixel_type == 0) {  // UINT
           for (size_t x = 0; x < static_cast<size_t>(samples_per_line); x++) {
@@ -9989,13 +10094,13 @@ int LoadDeepEXR(DeepImage *deep_image, const char *filename, const char **err) {
   deep_image->height = data_height;
 
   deep_image->channel_names = static_cast<const char **>(
-      malloc(sizeof(const char *) * static_cast<size_t>(num_channels)));
+      TINYEXR_MALLOC(sizeof(const char *) * static_cast<size_t>(num_channels)));
+  if (!deep_image->channel_names) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (size_t c = 0; c < static_cast<size_t>(num_channels); c++) {
-#ifdef _WIN32
-    deep_image->channel_names[c] = _strdup(channels[c].name.c_str());
-#else
-    deep_image->channel_names[c] = strdup(channels[c].name.c_str());
-#endif
+    deep_image->channel_names[c] = tinyexr::tinyexr_strdup(channels[c].name.c_str());
   }
   deep_image->num_channels = num_channels;
 
@@ -10022,7 +10127,7 @@ void InitEXRImage(EXRImage *exr_image) {
 
 void FreeEXRErrorMessage(const char *msg) {
   if (msg) {
-    free(reinterpret_cast<void *>(const_cast<char *>(msg)));
+    TINYEXR_FREE(reinterpret_cast<void *>(const_cast<char *>(msg)));
   }
   return;
 }
@@ -10041,25 +10146,25 @@ int FreeEXRHeader(EXRHeader *exr_header) {
   }
 
   if (exr_header->channels) {
-    free(exr_header->channels);
+    TINYEXR_FREE(exr_header->channels);
   }
 
   if (exr_header->pixel_types) {
-    free(exr_header->pixel_types);
+    TINYEXR_FREE(exr_header->pixel_types);
   }
 
   if (exr_header->requested_pixel_types) {
-    free(exr_header->requested_pixel_types);
+    TINYEXR_FREE(exr_header->requested_pixel_types);
   }
 
   for (int i = 0; i < exr_header->num_custom_attributes; i++) {
     if (exr_header->custom_attributes[i].value) {
-      free(exr_header->custom_attributes[i].value);
+      TINYEXR_FREE(exr_header->custom_attributes[i].value);
     }
   }
 
   if (exr_header->custom_attributes) {
-    free(exr_header->custom_attributes);
+    TINYEXR_FREE(exr_header->custom_attributes);
   }
 
   EXRSetNameAttr(exr_header, NULL);
@@ -10101,26 +10206,26 @@ int FreeEXRImage(EXRImage *exr_image) {
 
   for (int i = 0; i < exr_image->num_channels; i++) {
     if (exr_image->images && exr_image->images[i]) {
-      free(exr_image->images[i]);
+      TINYEXR_FREE(exr_image->images[i]);
     }
   }
 
   if (exr_image->images) {
-    free(exr_image->images);
+    TINYEXR_FREE(exr_image->images);
   }
 
   if (exr_image->tiles) {
     for (int tid = 0; tid < exr_image->num_tiles; tid++) {
       for (int i = 0; i < exr_image->num_channels; i++) {
         if (exr_image->tiles[tid].images && exr_image->tiles[tid].images[i]) {
-          free(exr_image->tiles[tid].images[i]);
+          TINYEXR_FREE(exr_image->tiles[tid].images[i]);
         }
       }
       if (exr_image->tiles[tid].images) {
-        free(exr_image->tiles[tid].images);
+        TINYEXR_FREE(exr_image->tiles[tid].images);
       }
     }
-    free(exr_image->tiles);
+    TINYEXR_FREE(exr_image->tiles);
   }
 
   return TINYEXR_SUCCESS;
@@ -10181,7 +10286,7 @@ int ParseEXRMultipartHeaderFromMemory(EXRHeader ***exr_headers,
       // Free malloc-allocated memory here.
       for (size_t i = 0; i < info.attributes.size(); i++) {
         if (info.attributes[i].value) {
-          free(info.attributes[i].value);
+          TINYEXR_FREE(info.attributes[i].value);
         }
       }
 
@@ -10200,7 +10305,7 @@ int ParseEXRMultipartHeaderFromMemory(EXRHeader ***exr_headers,
       // Free malloc-allocated memory here.
       for (size_t i = 0; i < info.attributes.size(); i++) {
         if (info.attributes[i].value) {
-          free(info.attributes[i].value);
+          TINYEXR_FREE(info.attributes[i].value);
         }
       }
 
@@ -10218,13 +10323,27 @@ int ParseEXRMultipartHeaderFromMemory(EXRHeader ***exr_headers,
 
   // allocate memory for EXRHeader and create array of EXRHeader pointers.
   (*exr_headers) =
-      static_cast<EXRHeader **>(malloc(sizeof(EXRHeader *) * infos.size()));
-
+      static_cast<EXRHeader **>(TINYEXR_MALLOC(sizeof(EXRHeader *) * infos.size()));
+  if (!(*exr_headers)) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
 
   int retcode = TINYEXR_SUCCESS;
 
   for (size_t i = 0; i < infos.size(); i++) {
-    EXRHeader *exr_header = static_cast<EXRHeader *>(malloc(sizeof(EXRHeader)));
+    EXRHeader *exr_header = static_cast<EXRHeader *>(TINYEXR_MALLOC(sizeof(EXRHeader)));
+    if (!exr_header) {
+      tinyexr::SetErrorMessage("Out of memory.", err);
+      // Free previously allocated headers.
+      for (size_t j = 0; j < i; j++) {
+        FreeEXRHeader((*exr_headers)[j]);
+        TINYEXR_FREE((*exr_headers)[j]);
+      }
+      TINYEXR_FREE((*exr_headers));
+      (*exr_headers) = NULL;
+      return TINYEXR_ERROR_OUT_OF_MEMORY;
+    }
     memset(exr_header, 0, sizeof(EXRHeader));
 
     std::string warn;
@@ -10234,9 +10353,13 @@ int ParseEXRMultipartHeaderFromMemory(EXRHeader ***exr_headers,
       // Free malloc-allocated memory here.
       for (size_t k = 0; k < infos[i].attributes.size(); k++) {
         if (infos[i].attributes[k].value) {
-          free(infos[i].attributes[k].value);
+          TINYEXR_FREE(infos[i].attributes[k].value);
         }
       }
+
+      // Free partially allocated header fields.
+      FreeEXRHeader(exr_header);
+      memset(exr_header, 0, sizeof(EXRHeader));
 
       if (!_err.empty()) {
         tinyexr::SetErrorMessage(
@@ -10625,8 +10748,12 @@ int SaveEXRToMemory(const float *data, int width, int height, int components,
   image.height = height;
 
   header.num_channels = components;
-  header.channels = static_cast<EXRChannelInfo *>(malloc(
+  header.channels = static_cast<EXRChannelInfo *>(TINYEXR_MALLOC(
       sizeof(EXRChannelInfo) * static_cast<size_t>(header.num_channels)));
+  if (!header.channels) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   // Must be (A)BGR order, since most of EXR viewers expect this channel order.
   if (components == 4) {
 #ifdef _MSC_VER
@@ -10667,9 +10794,16 @@ int SaveEXRToMemory(const float *data, int width, int height, int components,
   }
 
   header.pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(header.num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(header.num_channels)));
   header.requested_pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(header.num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(header.num_channels)));
+  if (!header.pixel_types || !header.requested_pixel_types) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    TINYEXR_FREE(header.channels);
+    TINYEXR_FREE(header.pixel_types);
+    TINYEXR_FREE(header.requested_pixel_types);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (int i = 0; i < header.num_channels; i++) {
     header.pixel_types[i] =
         TINYEXR_PIXELTYPE_FLOAT;  // pixel type of input image
@@ -10688,16 +10822,16 @@ int SaveEXRToMemory(const float *data, int width, int height, int components,
   unsigned char *mem_buf;
   size_t mem_size = SaveEXRImageToMemory(&image, &header, &mem_buf, err);
 
+  TINYEXR_FREE(header.channels);
+  TINYEXR_FREE(header.pixel_types);
+  TINYEXR_FREE(header.requested_pixel_types);
+
   if (mem_size == 0) {
     return TINYEXR_ERROR_SERIALIZATION_FAILED;
   }
 
-  free(header.channels);
-  free(header.pixel_types);
-  free(header.requested_pixel_types);
-
   if (mem_size > size_t(std::numeric_limits<int>::max())) {
-    free(mem_buf);
+    TINYEXR_FREE(mem_buf);
     return TINYEXR_ERROR_DATA_TOO_LARGE;
   }
 
@@ -10782,8 +10916,12 @@ int SaveEXR(const float *data, int width, int height, int components,
   image.height = height;
 
   header.num_channels = components;
-  header.channels = static_cast<EXRChannelInfo *>(malloc(
+  header.channels = static_cast<EXRChannelInfo *>(TINYEXR_MALLOC(
       sizeof(EXRChannelInfo) * static_cast<size_t>(header.num_channels)));
+  if (!header.channels) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   // Must be (A)BGR order, since most of EXR viewers expect this channel order.
   if (components == 4) {
 #ifdef _MSC_VER
@@ -10824,9 +10962,16 @@ int SaveEXR(const float *data, int width, int height, int components,
   }
 
   header.pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(header.num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(header.num_channels)));
   header.requested_pixel_types = static_cast<int *>(
-      malloc(sizeof(int) * static_cast<size_t>(header.num_channels)));
+      TINYEXR_MALLOC(sizeof(int) * static_cast<size_t>(header.num_channels)));
+  if (!header.pixel_types || !header.requested_pixel_types) {
+    tinyexr::SetErrorMessage("Out of memory.", err);
+    TINYEXR_FREE(header.channels);
+    TINYEXR_FREE(header.pixel_types);
+    TINYEXR_FREE(header.requested_pixel_types);
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
+  }
   for (int i = 0; i < header.num_channels; i++) {
     header.pixel_types[i] =
         TINYEXR_PIXELTYPE_FLOAT;  // pixel type of input image
@@ -10843,9 +10988,9 @@ int SaveEXR(const float *data, int width, int height, int components,
 
   int ret = SaveEXRImageToFile(&image, &header, outfilename, err);
 
-  free(header.channels);
-  free(header.pixel_types);
-  free(header.requested_pixel_types);
+  TINYEXR_FREE(header.channels);
+  TINYEXR_FREE(header.pixel_types);
+  TINYEXR_FREE(header.requested_pixel_types);
 
   return ret;
 }
@@ -11077,10 +11222,10 @@ static int AddStringAttribute(EXRHeader *exr_header, const char *name, const cha
 
   // Reallocate attributes array
   EXRAttribute *new_attrs = static_cast<EXRAttribute*>(
-      realloc(exr_header->custom_attributes,
+      TINYEXR_REALLOC(exr_header->custom_attributes,
               sizeof(EXRAttribute) * static_cast<size_t>(new_count)));
   if (!new_attrs) {
-    return TINYEXR_ERROR_INVALID_DATA;
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
   }
 
   exr_header->custom_attributes = new_attrs;
@@ -11100,9 +11245,9 @@ static int AddStringAttribute(EXRHeader *exr_header, const char *name, const cha
 #endif
 
   size_t value_len = strlen(value) + 1;  // Include null terminator
-  attr->value = static_cast<unsigned char*>(malloc(value_len));
+  attr->value = static_cast<unsigned char*>(TINYEXR_MALLOC(value_len));
   if (!attr->value) {
-    return TINYEXR_ERROR_INVALID_DATA;
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
   }
   memcpy(attr->value, value, value_len);
   attr->size = static_cast<int>(value_len);
@@ -11123,10 +11268,10 @@ static int AddIntAttribute(EXRHeader *exr_header, const char *name, int value) {
 
   // Reallocate attributes array
   EXRAttribute *new_attrs = static_cast<EXRAttribute*>(
-      realloc(exr_header->custom_attributes,
+      TINYEXR_REALLOC(exr_header->custom_attributes,
               sizeof(EXRAttribute) * static_cast<size_t>(new_count)));
   if (!new_attrs) {
-    return TINYEXR_ERROR_INVALID_DATA;
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
   }
 
   exr_header->custom_attributes = new_attrs;
@@ -11145,9 +11290,9 @@ static int AddIntAttribute(EXRHeader *exr_header, const char *name, int value) {
   attr->type[255] = '\0';
 #endif
 
-  attr->value = static_cast<unsigned char*>(malloc(sizeof(int)));
+  attr->value = static_cast<unsigned char*>(TINYEXR_MALLOC(sizeof(int)));
   if (!attr->value) {
-    return TINYEXR_ERROR_INVALID_DATA;
+    return TINYEXR_ERROR_OUT_OF_MEMORY;
   }
   memcpy(attr->value, &value, sizeof(int));
   attr->size = sizeof(int);
